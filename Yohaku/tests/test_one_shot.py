@@ -110,7 +110,7 @@ class OneShotInterfaceTests(unittest.TestCase):
         c=self.c
         for timer in (c.tick_timer,c.poll_timer,c.animation_timer,c.activity_timer,c.context_timer):timer.stop()
         c.panel.hide();c.settings.quiet_start=c.settings.quiet_end='00:00'
-        c.settings.departure_enabled=False;c.clear_reaction();c.user_hidden=False;c.hidden=False
+        c.settings.departure_enabled=False;c.clear_reaction();c.user_hidden=False
         c.select_content('one_shot');self.app.processEvents()
         self.addCleanup(self.cleanup_controller)
 

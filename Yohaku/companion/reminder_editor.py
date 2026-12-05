@@ -99,7 +99,7 @@ class ReminderEditor(QMainWindow):
         split.addWidget(self.fields)
         split.setSizes([260, 540])
         layout.addWidget(split, 1)
-        layout.addWidget(label('「平日」は月〜金、「営業日」は祝日・会社休日も除外します。通知は指定時刻から10分以内に1回。アプリ停止中・非表示・画面共有・おやすみ・静かな時間中は表示しません。', 'muted', True))
+        layout.addWidget(label('「平日」は月〜金、「営業日」は祝日・会社休日も除外します。通知は指定時刻から10分以内に1回。アプリ停止中・非表示・静かな時間中は表示しません。', 'muted', True))
         row = QHBoxLayout()
         row.addWidget(button('変更を取り消す', self.revert))
         row.addStretch()

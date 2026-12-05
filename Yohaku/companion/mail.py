@@ -45,7 +45,8 @@ def mail_identity(item):
 
 
 class OutlookMailWatcher:
-    def __init__(self, received, status, show_senders=False):
+    def __init__(self, received, status, show_senders=False, *, unread_only=False):
+        self.unread_only = unread_only
         self.received = received
         self.status = status
         self.stop_event = threading.Event()
@@ -81,6 +82,15 @@ class OutlookMailWatcher:
         if messages and not self.stop_event.is_set():
             self.received({'messages': messages})
 
+    def report_unread(self, inbox):
+        try:
+            unread = int(inbox.UnReadItemCount)
+        except Exception:
+            if self.unread_only:
+                raise  # Reconnect to the Inbox after Outlook restarts.
+            unread = -1
+        self.received({'unread_count': unread if unread >= 0 else None})
+
     def run(self):
         if sys.platform != 'win32':
             self.status('受信通知はWindowsの従来版Outlookで利用できます。')
@@ -93,6 +103,13 @@ class OutlookMailWatcher:
                 try:
                     application = win32com.client.GetActiveObject('Outlook.Application')
                     namespace = application.GetNamespace('MAPI')
+                    inbox = namespace.GetDefaultFolder(6)
+                    if self.unread_only:
+                        self.status('非表示中 · 未読件数のみ確認')
+                        while not self.stop_event.is_set():
+                            self.report_unread(inbox)
+                            self.stop_event.wait(15)
+                        break
                     watcher = self
 
                     def handle_ids(ids):
@@ -116,7 +133,6 @@ class OutlookMailWatcher:
                     except Exception:
                         sink = None
                         self.status('Outlook受信トレイを1秒間隔で確認中（イベント接続は利用不可）')
-                    inbox = namespace.GetDefaultFolder(6)
                     next_poll = time.monotonic()
                     while not self.stop_event.is_set():
                         pythoncom.PumpWaitingMessages()
@@ -124,13 +140,7 @@ class OutlookMailWatcher:
                             next_poll = time.monotonic() + 1
                             items = inbox.Items
                             items.Sort('[ReceivedTime]', True)
-                            try:
-                                unread = int(inbox.UnReadItemCount)
-                                if unread < 0:
-                                    unread = None
-                            except Exception:
-                                unread = None
-                            self.received({'unread_count': unread})
+                            self.report_unread(inbox)
                             latest = [self.poll_since]
 
                             def recent_items():
@@ -155,6 +165,6 @@ class OutlookMailWatcher:
                     sink = None
                 except Exception:
                     self.status('受信通知は再接続待ちです。従来版Outlookを開いてください。')
-                    self.stop_event.wait(2)
+                    self.stop_event.wait(15 if self.unread_only else 2)
         finally:
             pythoncom.CoUninitialize()

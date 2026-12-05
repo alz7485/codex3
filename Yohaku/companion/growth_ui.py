@@ -16,7 +16,7 @@ from .core import Notice
 from .costumes import CostumeRenderer
 from .dialogue import voice_for
 from .growth import GrowthEngine, GrowthStore, session_locked
-from .growth_content import load_catalog, seed_content,seed_examples
+from .growth_content import METRIC_CONDITIONS, load_catalog, seed_content,seed_examples
 from .growth_editor_widgets import frame_caption
 from .exp_popup import ExpPopup
 from .growth_records import collection_rows,next_unlocks,trophy_text
@@ -261,7 +261,7 @@ class GrowthService:
         self.renderer=CostumeRenderer();host.resident.costumes=self.renderer
         self.apply_costumes();self.write_errors()
         self.sample()
-        self.timer=QTimer(host);self.timer.setInterval(5000);self.timer.timeout.connect(self.sample);self.timer.start()
+        self.timer=QTimer(host);self.timer.setInterval(5000);self.timer.timeout.connect(self.sample_on_timer);self.timer.start()
 
     def error_text(self):return self.error or self.store.error or ('\n'.join(self.engine.catalog.errors[:5])) or '成長データはData/growth.json、追加パックはData/contentに保存します。'
 
@@ -273,6 +273,27 @@ class GrowthService:
             # Bounded, current diagnostic report, without PC titles/paths/content.
             path.write_text('\n'.join(errors[:200])+'\n',encoding='utf-8')
         except OSError:pass
+
+    def trophy_metrics(self):
+        """Measurements needed by the current character, including edited packs."""
+        names = set()
+        for item in self.engine.catalog.items['trophies'].values():
+            if self.host.settings.character in item['characters']:
+                for condition in item['conditions']:
+                    kind = condition['type']
+                    if kind == 'app_count':
+                        names.add('visible_apps')
+                    elif kind == 'metric':
+                        names.add(condition['metric'])
+                    elif kind in METRIC_CONDITIONS:
+                        names.add(METRIC_CONDITIONS[kind])
+        return names
+
+    def sample_on_timer(self):
+        self.sample()
+        interval = 10000 if self.host.user_hidden else 5000
+        if self.timer.interval() != interval:
+            self.timer.setInterval(interval)
 
     def sample(self):
         if self.closed:return
@@ -299,7 +320,7 @@ class GrowthService:
 
     def exp_visible(self):
         h=self.host
-        return (not self.closed and not h.hidden and not h.user_hidden and h.resident.isVisible()
+        return (not self.closed and not h.user_hidden and h.resident.isVisible()
                 and getattr(self,'exp_character',h.settings.character)==h.settings.character)
 
     def show_exp_gain(self,amount):
@@ -307,7 +328,14 @@ class GrowthService:
         self.exp_character=self.host.settings.character
         self.exp_popup.show_gain(amount)
 
+    def release_costumes(self):
+        self.renderer.images.clear()
+        self.renderer.cache.clear()
+        self.signature = None
+
     def apply_costumes(self):
+        if self.host.user_hidden:
+            return
         h=self.host;p=self.engine.progress(h.settings.character)
         signature=(h.settings.character,tuple(sorted(p['equipped'].items())),tuple(p['unlocked']))
         if getattr(self,'signature',None)!=signature:
@@ -321,6 +349,7 @@ class GrowthService:
         except (OSError,ValueError,TypeError,KeyError):
             self.error='追加コンテンツの解放を保存できませんでした。記録を初期化せず停止しています。'
         self.signature=None;self.apply_costumes();self.write_errors()
+        self.host.configure_mail()
         if self.window:self.window.refresh()
 
     def show(self):
@@ -340,11 +369,11 @@ class GrowthService:
         h=self.host
         if self.closed:return None
         if self.error or self.store.error or not self.engine.catalog.config:return None
-        if not h.settings.chatter or h.hidden or h.user_hidden or h.pending_reaction is not None:return None
+        if not h.settings.chatter or h.user_hidden or h.pending_reaction is not None:return None
         if h.engine.paused_until and now<h.engine.paused_until:return None
         from .core import is_quiet
         if is_quiet(now,h.settings):return None
-        if any(w is not None and w.isVisible() for w in (h.bubble,h.panel,h.history_window,h.editor,h.reminder_editor,h.context_editor,self.window,
+        if any(w is not None and w.isVisible() for w in (h.bubble,h.panel,h.history_window,h.reminder_editor,h.context_editor,self.window,
                 h.preview,h.menu,h.file_drop_service.editor,h.file_drop_service.destination_editor,h.file_drop_service.print_dialog)):return None
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None or session_locked():return None
         if h.file_drop_service.busy:return None

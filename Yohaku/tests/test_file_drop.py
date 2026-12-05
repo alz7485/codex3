@@ -148,6 +148,18 @@ class FileDropTests(unittest.TestCase):
         with self.assertRaises(FileDropError): execute('move', link, self.rule(2))
         self.assertTrue(source.exists())
 
+    def test_share_without_rename_or_timestamp_permission_moves_file(self):
+        source = self.inbox/'shared.txt'
+        source.write_bytes(b'network share')
+        denied = PermissionError(errno.EACCES, 'rename denied')
+        denied.winerror = 5
+        with patch('companion.file_drop.os.link', side_effect=denied), \
+             patch('companion.file_drop.Path.rename', side_effect=denied), \
+             patch('companion.file_drop.shutil.copystat', side_effect=denied):
+            result = execute('move', source, self.rule(2))
+        self.assertEqual(Path(result['path']).read_bytes(), b'network share')
+        self.assertFalse(source.exists())
+
     def test_cross_volume_move_and_copy_failure_preserve_source(self):
         for fail in (False, True):
             source = self.inbox/f'cross{fail}.txt'; source.write_bytes(b'original')

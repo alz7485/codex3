@@ -93,6 +93,14 @@ class ConditionDialog(QDialog):
         super().accept()
 
 
+def dialogue_window(data_root):
+    from .core import Settings
+    from .dialogue import DialogueStore
+    from .dialogue_editor import DialogueEditor
+    settings = Settings.load(data_root / 'settings.json')
+    return DialogueEditor(DialogueStore(data_root / 'dialogue.json', settings.interval))
+
+
 class ContentEditor(QMainWindow):
     def __init__(self,content_root):
         super().__init__();self.root=Path(content_root);seed_content(self.root)
@@ -105,6 +113,8 @@ class ContentEditor(QMainWindow):
         header.addWidget(action('新しいパック',self.new_pack));header.addWidget(action('パックを取り込む',self.import_pack))
         header.addWidget(action('保存内容を再読み込み',self.reload_pack))
         self.pack_combo.currentIndexChanged.connect(self.open_selected_pack)
+        self.dialogue_window = None
+        self.menuBar().addAction('会話を編集', self.open_dialogue)
         self.tabs=QTabWidget();outer.addWidget(self.tabs,1)
         content=QWidget();layout=QVBoxLayout(content);self.tabs.addTab(content,'コンテンツ')
         meta=QHBoxLayout();layout.addLayout(meta);self.pack_name=QLineEdit();self.pack_enabled=QCheckBox('このパックを有効にする')
@@ -471,6 +481,15 @@ class ContentEditor(QMainWindow):
             self.refresh_packs(target)
         except (OSError,ValueError,TypeError) as e:self.status.setText(str(e))
 
+    def open_dialogue(self):
+        if self.dialogue_window is None:
+            self.dialogue_window = dialogue_window(self.root.parent)
+        elif not self.dialogue_window.dirty:
+            self.dialogue_window.revert()
+        self.dialogue_window.show()
+        self.dialogue_window.raise_()
+        self.dialogue_window.activateWindow()
+
     def closeEvent(self,event):
         if self.document is not None and self.changed():
             answer=QMessageBox.question(self,'未保存の編集','保存せずに閉じますか？')
@@ -481,14 +500,15 @@ class ContentEditor(QMainWindow):
         self.stop_preview();super().hideEvent(event)
 
 
-def run(content_root=None):
+def run(content_root=None, dialogue=False):
     from .storage import data_directory
     from .ui import create_application,lock_data_directory
     app=create_application();app.setQuitOnLastWindowClosed(True)
     try:
         if content_root is None and not data_directory().exists():
             guard=lock_data_directory(data_directory());guard.unlock()
-        editor=ContentEditor(Path(content_root) if content_root else data_directory()/'content')
+        root = Path(content_root) if content_root else data_directory() / 'content'
+        editor = dialogue_window(root.parent) if dialogue else ContentEditor(root)
     except (OSError,ValueError) as e:QMessageBox.critical(None,'Yohaku コンテンツエディタ',str(e));return 1
     editor.show()
     return app.exec()

@@ -12,7 +12,7 @@ from companion.core import Settings, save_json
 from companion.dialogue import (AUTO_PERSONALITY, MAX_BYTES, VOICE_NAMES, DialogueError,
                                DialogueStore, defaults, document_size, read_document, validate)
 from companion.dialogue_editor import DialogueEditor
-from companion.ui import character_frames, character_pixmap, create_application
+from companion.ui import Mascot, character_frames, character_pixmap, create_application
 from scripts.package_source import source_files
 
 
@@ -93,6 +93,21 @@ class LightweightCharacterTests(unittest.TestCase):
             store.save(editor.draft); self.assertEqual(read_document(store.path), editor.draft)
         finally:
             editor.dirty = False; editor.hide(); editor.deleteLater()
+
+    def test_static_portraits_do_not_load_motion_and_live_mascots_reuse_frames(self):
+        character_frames.cache_clear()
+        first, second = Mascot(character='A'), Mascot(character='B')
+        for mascot in (first, second):
+            mascot.frame_index = 24
+            self.assertFalse(mascot.grab().isNull())
+        self.assertEqual(character_frames.cache_info().misses, 0)
+        for _ in range(2):
+            for mascot in (first, second):
+                mascot.frame_index = 16
+                self.assertFalse(mascot.grab().isNull())
+        self.assertEqual(character_frames.cache_info().misses, 2)
+        first.set_character('E')
+        self.assertEqual(first.pose_frame(16).toImage(), character_frames('E')[16].toImage())
 
     def test_runtime_artwork_has_only_three_sheets_and_shared_fronts(self):
         project = Path(__file__).resolve().parents[1]

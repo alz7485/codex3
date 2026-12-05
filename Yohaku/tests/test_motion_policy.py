@@ -88,6 +88,59 @@ class WalkingPolicyTests(unittest.TestCase):
             for attr in ('editor', 'reminder_editor', 'context_editor'):
                 getattr(c, attr).hide(); setattr(c, attr, None)
 
+    def test_stable_idle_uses_slower_ticks_and_walk_preparation_restores_fast_ticks(self):
+        c = self.c
+        c.settings.walking = False
+        self.advance(.4)
+        self.assertEqual(c.animation_timer.interval(), 50)
+        c.settings.walking = True
+        self.advance(.3)
+        self.assertIn(c.motion.phase, ('look', 'lean'))
+        self.assertEqual(c.animation_timer.interval(), 16)
+        self.advance(.6)
+        self.assertTrue(c.motion.walking)
+        self.assertEqual(c.animation_timer.interval(), 16)
+
+    def test_repeated_hides_release_sprites_and_restore_on_each_tray_click(self):
+        from companion.ui import character_frames, mirrored_frame
+        c = self.c
+        with patch.object(QSystemTrayIcon, 'isSystemTrayAvailable', return_value=True):
+            expected = c.resident.pose_frame(16).toImage()
+            for hide in (c.hide_character, c.hide_character):
+                mirrored_frame(c.resident.pose_frame(16))
+                hide()
+                self.assertFalse(c.animation_timer.isActive())
+                self.assertFalse(c.resident.isVisible())
+                self.assertIsNone(c.resident.animation_frames)
+                self.assertEqual(character_frames.cache_info().currsize, 0)
+                self.assertEqual(mirrored_frame.cache_info().currsize, 0)
+                c.growth_service.sample_on_timer()
+                self.assertIsNone(c.growth_service.signature)
+                self.assertEqual(c.growth_service.timer.interval(), 10000)
+                c.tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
+                self.assertTrue(c.resident.isVisible())
+                self.assertTrue(c.animation_timer.isActive())
+                self.assertEqual(c.resident.pose_frame(16).toImage(), expected)
+                c.open_choices()
+                self.assertTrue(c.bubble.isVisible())
+                c.bubble.dismiss()
+
+    def test_deferred_calendar_read_runs_on_restore_and_trophy_read_still_runs_hidden(self):
+        c = self.c
+        with patch.object(QSystemTrayIcon, 'isSystemTrayAvailable', return_value=True), \
+             patch.object(c, 'refresh') as refresh, patch.object(c, 'configure_mail'), \
+             patch.object(c.growth_service, 'trophy_metrics', return_value=set()) as metrics:
+            c.settings.outlook_enabled = True
+            c.hide_character()
+            c.poll()
+            refresh.assert_not_called()
+            c.toggle_visibility()
+            refresh.assert_called_once()
+            c.hide_character()
+            metrics.return_value = {'weekly_events'}
+            c.poll()
+            self.assertEqual(refresh.call_count, 2)
+
     def test_choices_and_unread_reactions_still_stop_walking_until_dismissed(self):
         c = self.c; c.open_choices(); self.advance(); self.assertEqual(c.motion_x, 200.)
         c.bubble.dismiss(); self.advance(); self.assertNotEqual(c.motion_x, 200.)
@@ -97,11 +150,11 @@ class WalkingPolicyTests(unittest.TestCase):
 
     def test_animation_walking_pause_and_visibility_switches_still_stop_motion(self):
         c = self.c
-        for attr in ('animation', 'walking', 'user_hidden', 'hidden'):
+        for attr in ('animation', 'walking', 'user_hidden',):
             with self.subTest(setting=attr):
                 previous = getattr(c.settings if attr in ('animation', 'walking') else c, attr)
                 target = c.settings if attr in ('animation', 'walking') else c
-                setattr(target, attr, attr in ('user_hidden', 'hidden'))
+                setattr(target, attr, attr in ('user_hidden',))
                 self.reset_motion(); self.advance(); self.assertEqual(c.motion_x, 200.)
                 setattr(target, attr, previous)
         c.engine.paused_until = Evening.now() + timedelta(hours=1)

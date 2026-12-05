@@ -23,6 +23,14 @@ class DialogueJsonTests(unittest.TestCase):
         self.engine.last_display = self.now
         self.engine.session_spoken = True
 
+    def test_stale_editor_must_reload_before_overwriting_external_save(self):
+        editor = DialogueStore(self.path)
+        self.store.save(self.store.data)
+        with self.assertRaises(DialogueError):
+            editor.save(editor.data)
+        self.assertTrue(editor.reload_if_changed())
+        editor.save(editor.data)
+
     def test_utf8_multiline_save_reload_and_live_engine(self):
         draft = deepcopy(self.store.data)
         voice = draft['profiles']['A']['voice']

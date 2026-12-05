@@ -29,12 +29,12 @@ class FileDropController(QObject):
         owner.bubble.file_action_requested.connect(self.run)
         owner.bubble.file_settings_requested.connect(self.show_destination_editor)
         owner.bubble.hidden.connect(self.cancel_pending)
-        owner.menu.addAction('ドロップしたファイルの処理',self.show_editor)
-        owner.menu.addAction('移動先を編集',self.show_destination_editor)
+        owner.edit_menu.addAction('ドロップしたファイルの処理',self.show_editor)
+        owner.edit_menu.addAction('移動先を編集',self.show_destination_editor)
 
     def allowed(self):
         c=self.owner
-        return (not self.closed and not self.busy and self.store.data['enabled'] and not c.hidden and not c.user_hidden
+        return (not self.closed and not self.busy and self.store.data['enabled'] and not c.user_hidden
                 and c.pending_reaction is None and not (c.bubble.isVisible() and c.bubble.current=='one_shot'))
 
     def cancel_pending(self):
@@ -59,7 +59,7 @@ class FileDropController(QObject):
 
     def show_choices(self):
         c=self.owner
-        if not self.pending_items or c.hidden or c.user_hidden or self.busy:return
+        if not self.pending_items or c.user_hidden or self.busy:return
         if self.stage in ('destination','extract_destination'):self.destinations.__init__(self.destinations.path,self.store)
         error=self.store.error or (self.destinations.error if self.stage in ('destination','extract_destination') else '')
         c.bubble.show_drop_stage(self.pending_items,self.stage,self.destinations.data['destinations'],error)
@@ -97,13 +97,13 @@ class FileDropController(QObject):
 
     def message(self,text):
         c=self.owner
-        if self.closed or c.hidden or c.user_hidden:return
+        if self.closed or c.user_hidden:return
         c.bubble.display(Notice('',text));c.position()
 
     def run(self,action):
         c=self.owner
         if (self.busy or self.closed or not self.pending_items or not c.bubble.isVisible()
-                or c.bubble.current!='file_drop' or c.hidden or c.user_hidden or self.store.error or not self.store.data['enabled']):return
+                or c.bubble.current!='file_drop' or c.user_hidden or self.store.error or not self.store.data['enabled']):return
         paths=self.pending_items;group=self.pending_group
         if self.stage=='action':
             allowed={'move','extract'} if group=='archive' else {'move','shelve','print_pdf'} if group=='pdf' else {'move','shelve'}
@@ -188,7 +188,7 @@ class FileDropController(QObject):
             if result.get('source_retained'):
                 text += '\n'+phrase('source_retained')
         c = self.owner
-        if not self.closed and not c.hidden and not c.user_hidden and c.bubble.isVisible():
+        if not self.closed and not c.user_hidden and c.bubble.isVisible():
             if c.bubble.current == 'one_shot':
                 c.bubble.inline_mail.setText(text); c.bubble.inline_mail.show()
                 c.bubble.resize_text(); c.position(); return

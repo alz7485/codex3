@@ -610,6 +610,8 @@ class DialogueStore:
     def __init__(self, path, legacy_interval=10):
         self.path = Path(path)
         self.error = ''
+        self.legacy_interval = legacy_interval
+        self.revision = self.file_revision()
         self.data = defaults()
         if self.path.exists():
             try:
@@ -619,17 +621,46 @@ class DialogueStore:
         else:
             self.data['options']['interval_minutes'] = legacy_interval
 
+    def file_revision(self):
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    def reload_if_changed(self):
+        revision = self.file_revision()
+        if revision == self.revision:
+            return False
+        if revision is None:
+            self.data = defaults()
+            self.data['options']['interval_minutes'] = self.legacy_interval
+        else:
+            self.data = read_document(self.path)
+        self.revision = revision
+        self.error = ''
+        return True
+
     def save(self, document):
         candidate = validate(document)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        from PySide6.QtCore import QLockFile
+        lock = QLockFile(str(self.path) + '.lock')
+        if not lock.tryLock(0):
+            raise DialogueError('別の画面で会話を保存中です。もう一度保存してください。')
+        if self.file_revision() != self.revision:
+            lock.unlock()
+            raise DialogueError('会話の保存内容が変わりました。再読み込みしてから編集してください。')
         temporary = self.path.with_suffix('.json.tmp')
         try:
             temporary.write_text(document_text(candidate), encoding='utf-8', newline='\n')
             if self.path.exists():
                 shutil.copy2(self.path, self.path.with_suffix('.json.bak'))
             temporary.replace(self.path)
+            self.revision = self.file_revision()
         finally:
             temporary.unlink(missing_ok=True)
+            lock.unlock()
         self.data = candidate
         self.error = ''
 

@@ -70,7 +70,7 @@ class MailWatcherTests(unittest.TestCase):
         for i in range(2100):cache.accept(f'id-{i}')
         self.assertEqual(len(cache.seen),2048)
 
-    def exercise_watcher(self, events=True):
+    def exercise_watcher(self, events=True, unread_only=False):
         delivered=[];status=[];state={}
         now=datetime.now(timezone.utc)
         class Message:
@@ -100,8 +100,8 @@ class MailWatcherTests(unittest.TestCase):
         pythoncom=types.ModuleType('pythoncom');pythoncom.CoInitialize=lambda:None;pythoncom.CoUninitialize=lambda:None
         def received(payload):
             delivered.append(payload)
-            if 'messages' in payload: watcher.stop()
-        watcher=OutlookMailWatcher(received,status.append,False)
+            if unread_only or 'messages' in payload: watcher.stop()
+        watcher=OutlookMailWatcher(received,status.append,False,unread_only=unread_only)
         def pump():
             if events:
                 state['handler'].OnNewMailEx('new')
@@ -112,10 +112,17 @@ class MailWatcherTests(unittest.TestCase):
         with patch.dict(sys.modules,{'pythoncom':pythoncom,'win32com':package,'win32com.client':client}),patch('companion.mail.sys.platform','win32'):
             watcher.run()
         self.assertEqual(activations,['Outlook.Application'])
+        if unread_only:
+            self.assertEqual(delivered,[{'unread_count':7}])
+            self.assertNotIn('handler',state)
+            return
         self.assertEqual([p for p in delivered if 'messages' in p],[{'messages':[{'kind':'mail'}]}])
         if not events: self.assertIn({'unread_count':7},delivered)
         self.assertEqual(new.subject_reads,0)
         self.assertTrue(status)
+
+    def test_hidden_watcher_only_reads_unread_count(self):
+        self.exercise_watcher(unread_only=True)
 
     def test_new_mail_event_is_immediate_without_subject_body_or_sender_reads(self):
         self.exercise_watcher(events=True)

@@ -43,8 +43,6 @@ class UserInterfaceTests(unittest.TestCase):
         c.bubble.hide()
         c.interaction.hide()
         c.history_window.hide()
-        if c.editor:
-            c.editor.hide()
         cls.temp.cleanup()
         if cls.old_local is None:
             os.environ.pop("LOCALAPPDATA", None)
@@ -684,23 +682,20 @@ class UserInterfaceTests(unittest.TestCase):
             p.attendance_url.setText(c.settings.attendance_url)
             p.departure_message.setPlainText(c.settings.departure_message)
 
-    def test_pause_and_restore(self):
-        c = self.controller
-        c.pause()
-        self.assertIsNotNone(c.engine.paused_until)
-        self.assertIn("解除", c.panel.pause_button.text())
-        c.pause()
-        self.assertIsNone(c.engine.paused_until)
+    def test_tray_has_no_one_hour_pause(self):
+        self.assertFalse(any('おやすみ' in action.text() for action in self.controller.menu.actions()))
 
-    def test_sharing_hides_character_and_blocks_sample(self):
+    def test_hiding_hides_character_and_blocks_sample(self):
         c = self.controller
-        c.share()
-        self.assertTrue(c.hidden)
+        with patch('companion.ui.QSystemTrayIcon.isSystemTrayAvailable', return_value=True):
+            c.toggle_visibility()
+        self.assertTrue(c.user_hidden)
         self.assertFalse(c.resident.isVisible())
         self.assertFalse(c.panel.isVisible())
         c.sample()
         self.assertFalse(c.bubble.isVisible())
-        c.share()
+        with patch('companion.ui.QSystemTrayIcon.isSystemTrayAvailable', return_value=True):
+            c.toggle_visibility()
         self.assertTrue(c.resident.isVisible())
 
     def test_privacy_change_clears_cached_title_and_bubble(self):
@@ -779,17 +774,19 @@ class UserInterfaceTests(unittest.TestCase):
             c.engine.paused_until = None
             c.bubble.hide()
 
-    def test_switching_while_sharing_keeps_resident_hidden(self):
+    def test_switching_while_hidden_keeps_resident_hidden(self):
         c = self.controller
-        c.share()
+        with patch('companion.ui.QSystemTrayIcon.isSystemTrayAvailable', return_value=True):
+            c.toggle_visibility()
         try:
             c.panel.character_buttons["E"].click()
             self.assertFalse(c.resident.isVisible())
             self.assertFalse(c.bubble.isVisible())
-            self.assertTrue(c.hidden)
+            self.assertTrue(c.user_hidden)
             self.assertEqual(c.resident.character, "E")
         finally:
-            c.share()
+            with patch('companion.ui.QSystemTrayIcon.isSystemTrayAvailable', return_value=True):
+                c.toggle_visibility()
             c.panel.character_buttons["A"].click()
 
     def test_all_character_assets_have_transparent_background(self):
@@ -922,19 +919,21 @@ class UserInterfaceTests(unittest.TestCase):
             c.interaction.hide()
             c.activity_history.clear()
 
-    def test_screen_sharing_hides_dedicated_history_and_usual_bubble(self):
+    def test_hiding_character_hides_dedicated_history_and_usual_bubble(self):
         c = self.controller
         c.open_choices()
         c.select_content("activity_manager")
         self.assertTrue(c.history_window.isVisible())
-        c.share()
+        with patch('companion.ui.QSystemTrayIcon.isSystemTrayAvailable', return_value=True):
+            c.toggle_visibility()
         try:
             self.assertFalse(c.bubble.isVisible())
             self.assertFalse(c.history_window.isVisible())
             c.select_content("activity_manager")
             self.assertFalse(c.history_window.isVisible())
         finally:
-            c.share()
+            with patch('companion.ui.QSystemTrayIcon.isSystemTrayAvailable', return_value=True):
+                c.toggle_visibility()
 
     def test_auto_notice_and_click_use_same_speech_window_with_five_separate_rows(self):
         c = self.controller
@@ -1077,9 +1076,8 @@ class UserInterfaceTests(unittest.TestCase):
         c = self.controller
         original = deepcopy(c.dialogue.data)
         try:
-            c.panel.dialogue_requested.emit()
-            e = c.editor
-            self.assertTrue(e.isVisible())
+            from companion.content_editor import dialogue_window
+            e = dialogue_window(c.path)
             e.voice.setCurrentText('控えめな皮肉屋')
             e.phrase_topics.setCurrentRow(0)
             e.line_edit.setPlainText('編集画面から保存した一言です。')
@@ -1087,6 +1085,7 @@ class UserInterfaceTests(unittest.TestCase):
             e.options['bubble_seconds'].setValue(85)
             generation, connected = c.generation, c.connected
             self.assertTrue(e.save())
+            self.app.processEvents()
             with patch.object(c.engine, 'choose', side_effect=lambda values: values[0]):
                 self.assertEqual(c.engine.phrase('call'), '編集画面から保存した一言です。')
             self.assertEqual(c.settings.interval, 17)
@@ -1096,30 +1095,17 @@ class UserInterfaceTests(unittest.TestCase):
             c.open_choices()
             self.assertEqual(c.bubble.timer.interval(), 85000)
             e.hide()
-            c.show_dialogue_editor()
-            self.assertEqual(e.line_edit.toPlainText(), '編集画面から保存した一言です。')
-            e.hide()
         finally:
             c.dialogue.save(original)
             c.dialogue_saved()
             c.bubble.hide()
-            if c.editor:
-                c.editor.revert()
-                c.editor.hide()
 
-    def test_quit_keeps_application_running_when_editor_cancelled(self):
-        from PySide6.QtWidgets import QMessageBox
+    def test_panel_launches_separate_dialogue_editor_for_active_data(self):
         c = self.controller
-        c.show_dialogue_editor()
-        c.editor.line_edit.setPlainText('保存前の内容')
-        try:
-            with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Cancel), patch.object(c.app, 'quit') as quit_app:
-                c.request_quit()
-                quit_app.assert_not_called()
-            self.assertTrue(c.editor.dirty)
-        finally:
-            c.editor.revert()
-            c.editor.hide()
+        with patch('companion.ui.QProcess.startDetached', return_value=(True, 42)) as launch:
+            c.panel.dialogue_requested.emit()
+        args = launch.call_args.args[1]
+        self.assertEqual(args[-3:], ['--dialogue', '--content-root', str(c.path / 'content')])
 
     def test_left_click_is_message_right_click_is_menu_with_hide_action(self):
         from PySide6.QtCore import Qt

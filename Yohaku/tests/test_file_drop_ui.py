@@ -307,12 +307,13 @@ class FileDropUITests(unittest.TestCase):
         self.c.file_drop_service.finished({'path': str(self.output/'a.txt')}, '')
         self.assertFalse(self.c.bubble.isVisible())
 
-    def test_sharing_hides_both_general_and_destination_editors(self):
+    def test_hiding_hides_both_general_and_destination_editors(self):
         service=self.c.file_drop_service;service.show_editor();service.show_destination_editor()
         self.assertTrue(service.destination_editor.isVisible())
-        self.c.share()
+        with patch('companion.ui.QSystemTrayIcon.isSystemTrayAvailable', return_value=True):
+            self.c.toggle_visibility()
         self.assertFalse(service.editor.isVisible());self.assertFalse(service.destination_editor.isVisible())
-        if self.c.hidden:self.c.share()
+        if self.c.user_hidden:self.c.toggle_visibility()
 
     def test_deposit_is_first_choice_and_only_saves_a_reference(self):
         self.c.panel.shelf_period.setCurrentIndex(self.c.panel.shelf_period.findData('forever'))

@@ -263,7 +263,11 @@ def move_file(source, target):
                 target.unlink(); raise
         return target
     except OSError as error:
-        if error.errno != errno.EXDEV:
+        # SMB providers may report access denied or unsupported rename even
+        # when an exclusive file creation on the destination is permitted.
+        copy_allowed = (error.errno == errno.EXDEV or
+                        getattr(error, 'winerror', None) in (1, 5, 17, 50))
+        if not copy_allowed:
             raise FileDropError('ファイルを移動できません。使用中・権限・同名ファイルを確認してください。') from None
     created = False
     try:
@@ -273,7 +277,15 @@ def move_file(source, target):
             shutil.copyfileobj(reader, writer, 1024 * 1024)
         if source.is_symlink() or file_identity(source) != before:
             raise OSError('Source changed')
-        shutil.copystat(source, target, follow_symlinks=False)
+        if target.stat().st_size != before[2]:
+            raise OSError('Incomplete copy')
+        try:
+            shutil.copystat(source, target, follow_symlinks=False)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EPERM, errno.ENOTSUP) and getattr(error, 'winerror', None) not in (1, 5, 50):
+                raise
+        if source.is_symlink() or file_identity(source) != before:
+            raise OSError('Source changed')
         source.unlink()
         return target
     except OSError:

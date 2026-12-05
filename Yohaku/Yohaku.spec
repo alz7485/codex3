@@ -11,7 +11,7 @@ a = Analysis(
     binaries=[],
     datas=[(str(assets), "companion/assets")],
     hiddenimports=["win32timezone", "pythoncom", "win32com.client", "win32com.shell.shell"],
-    hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False,
+    hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=["companion.dialogue_editor"], noarchive=False,
 )
 pyz = PYZ(a.pure)
 exe = EXE(

@@ -50,7 +50,7 @@ class ShelfController(QObject):
         except (ShelfError,OSError):self.owner.panel.shelf_status.setText(self.store.error or '期限切れの登録を整理できません。保存先をご確認ください。')
     def show(self):
         c=self.owner
-        if c.hidden or c.user_hidden:return
+        if c.user_hidden:return
         try:items=self.store.prune(self.now());error=''
         except (ShelfError,OSError):items=[];error=c.engine.system_phrase('shelf_load_failed')+('\n'+self.store.error if self.store.error else '')
         c.bubble.show_shelf(items,error);c.position()

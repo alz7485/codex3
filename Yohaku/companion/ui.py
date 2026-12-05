@@ -11,8 +11,8 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QDate, QEvent, QLocale, QLockFile, QObject, QPoint, QRect, QRectF, QSize, Qt, QTime, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTransform
+from PySide6.QtCore import QDate, QEvent, QFileSystemWatcher, QProcess, QLocale, QLockFile, QObject, QPoint, QRect, QRectF, QSize, Qt, QTime, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPixmapCache, QTransform
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCalendarWidget, QCheckBox, QComboBox, QFrame, QGridLayout, QHeaderView, QHBoxLayout, QLabel, QMainWindow,
     QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon, QTimeEdit, QDateEdit,
@@ -190,47 +190,28 @@ def box(parent=None, margins=0, spacing=10):
     return layout
 
 
-@lru_cache(maxsize=3)
-def character_pixmap(character):
-    # Reuse the front artwork for thumbnails and the static pose as well.
-    # Separate large still-image PNGs are no longer needed in the bundle.
-    return character_frames(character)[24]
+CHARACTER_ART = Path(__file__).parent / "assets" / "characters"
+MOTION_TICK_MS = 16
+IDLE_TICK_MS = 50
+POSE_BLEND_SECONDS = 0.085
 
 
 @lru_cache(maxsize=3)
-def character_frames(character):
-    path = Path(__file__).parent / "assets" / "characters" / f"{character.lower()}_motion.png"
-    sheet = QPixmap(str(path))
-    if sheet.isNull():
-        raise RuntimeError(f"アニメーション画像を読み込めません: {path.name}")
-    width, height = sheet.width() // 6, sheet.height() // 4
-    frames = tuple(sheet.copy((i % 6) * width, (i // 6) * height, width, height) for i in range(24))
-    # Recorded content rectangles exclude neighboring-cell fragments, while one
-    # shared canvas preserves scale and baseline throughout the animation.
-    layout = json.loads((path.parent / "motion_layout.json").read_text())
-    content = [QRect(*values) for values in layout[character.lower()]]
+def character_layout(character):
+    layout = json.loads((CHARACTER_ART / "motion_layout.json").read_text())
+    content = tuple(QRect(*values) for values in layout[character.lower()])
     bounds = QRect()
-    cleaned = []
-    for frame, rect in zip(frames, content):
-        clipped = QPixmap(frame.size())
-        clipped.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(clipped)
-        painter.drawPixmap(rect, frame, rect)
-        painter.end()
-        cleaned.append(clipped)
+    for rect in content:
         bounds = bounds.united(rect)
-    # The old eight drawings repeated the same leading foot. Articulate both
-    # neutral feet in opposite phases instead of replaying those poses.
-    from .walk_animation import walk_frames
-    cleaned[16:24]=walk_frames(cleaned[0],character,bounds.center().x(),
-                               content[0].bottom(),content[0].center().x())
-    frames = tuple(frame.copy(bounds) for frame in cleaned)
-    # Dedicated front-view artwork: rows A/B/E plus a separate cat strip,
-    # columns normal/blink/
-    # troubled/angry. Keep a shared canvas and the existing neutral baseline
-    # so switching between a walk and a front pose does not change size.
+    return content, bounds
+
+
+@lru_cache(maxsize=3)
+def character_front_frames(character):
+    content, bounds = character_layout(character)
+    # Align the four front expressions to the neutral walking baseline.
     front_name = 'front_reactions.png'
-    front = QPixmap(str(path.parent / front_name))
+    front = QPixmap(str(CHARACTER_ART / front_name))
     if front.isNull():
         raise RuntimeError(f'正面向き画像を読み込めません: {front_name}')
     left, top, w, h = {'A': (35, 25, 270, 282), 'B': (40, 315, 270, 294),
@@ -249,8 +230,48 @@ def character_frames(character):
                            content[0].bottom() - bounds.top() + 1 - source.height(), source)
         painter.end()
         front_frames.append(frame)
-    return frames + tuple(front_frames)
+    return tuple(front_frames)
 
+
+def character_pixmap(character):
+    return character_front_frames(character)[0]
+
+
+@lru_cache(maxsize=1)
+def character_frames(character):
+    path = CHARACTER_ART / f"{character.lower()}_motion.png"
+    sheet = QPixmap(str(path))
+    if sheet.isNull():
+        raise RuntimeError(f"アニメーション画像を読み込めません: {path.name}")
+    width, height = sheet.width() // 6, sheet.height() // 4
+    content, bounds = character_layout(character)
+    frames = []
+    for index, rect in enumerate(content[:16]):
+        frame = QPixmap(bounds.size())
+        frame.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(frame)
+        source = rect.translated(index % 6 * width, index // 6 * height)
+        painter.drawPixmap(rect.topLeft() - bounds.topLeft(), sheet, source)
+        painter.end()
+        frames.append(frame)
+
+    # The walking rig uses coordinates in the original, uncropped neutral cell.
+    neutral = QPixmap(width, height)
+    neutral.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(neutral)
+    painter.drawPixmap(content[0], sheet, content[0])
+    painter.end()
+    from .walk_animation import walk_frames
+    for frame in walk_frames(neutral, character, bounds.center().x(),
+                             content[0].bottom(), content[0].center().x()):
+        frames.append(frame.copy(bounds))
+    return tuple(frames) + character_front_frames(character)
+
+
+@lru_cache(maxsize=2)
+def mirrored_frame(frame):
+    # Both inputs to a crossfade are immutable sprite or costume frames.
+    return frame.transformed(QTransform().scale(-1, 1))
 
 
 def blend_frames(previous, current, progress):
@@ -259,6 +280,10 @@ def blend_frames(previous, current, progress):
     Two source-over draws dim shared opaque pixels to 75% at the midpoint.
     Adding the weighted frames on a transparent surface preserves their alpha.
     """
+    if progress == 0:
+        return previous
+    if progress == 1 and current.size() == previous.size():
+        return current
     weighted = []
     for source, opacity in ((previous, 1 - progress), (current, progress)):
         frame = QPixmap(source.size())
@@ -401,6 +426,7 @@ class Mascot(QWidget):
     def set_character(self, character):
         self.level_up.cancel()
         self.character = character if character in CHARACTERS else "A"
+        self.animation_frames = None
         self.pixmap = character_pixmap(self.character)
         self.previous_frame = None
         self.prop_timer.stop(); self.prop_from = self.prop_target = None
@@ -425,12 +451,27 @@ class Mascot(QWidget):
         self.growth_effect_timer.start();self.update()
 
     def hideEvent(self,event):
+        self.animation_frames = None
+        self.growth_effect_until = 0.0
+        self.growth_effect_timer.stop()
         self.level_up.cancel()
         super().hideEvent(event)
 
     def advance_growth_effect(self):
         if time.monotonic()>=self.growth_effect_until or not self.isVisible():self.growth_effect_timer.stop()
         self.update()
+
+    def motion_frames(self):
+        if self.animation_frames is None:
+            self.animation_frames = character_frames(self.character)
+        return self.animation_frames
+
+    def pose_frame(self, index):
+        if index == 24:
+            return self.pixmap
+        if index > 24:
+            return character_front_frames(self.character)[index - 24]
+        return self.motion_frames()[index]
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -446,39 +487,38 @@ class Mascot(QWidget):
             p.translate(self.width()/2,5);p.rotate(self.pickup_sway);p.translate(-self.width()/2,-5)
             p.drawPixmap(target,self.pickup_frame,QRectF(self.pickup_frame.rect()));p.end();return
         prop = self.mail_frame if self.mail_raised else self.note_frames[0] if self.taking_notes else self.calendar_frame if self.calendar_checking else self.held_frame
-        if self.taking_notes and not self.mail_raised and self.prop_animation_enabled:
-            amount=(1-math.cos((time.monotonic()-self.note_started)*math.tau/1.1))/2
-            prop=blend_frames(self.note_frames[0],self.note_frames[1],amount)
         if self.prop_timer.isActive() and self.prop_from is not None:
             progress = min(1., max(0., (time.monotonic()-self.prop_started)/.20))
             progress = progress*progress*(3-2*progress)
             prop = blend_frames(self.prop_from, self.prop_target, progress)
+        elif self.taking_notes and not self.mail_raised and self.prop_animation_enabled:
+            amount=(1-math.cos((time.monotonic()-self.note_started)*math.tau/1.1))/2
+            prop=blend_frames(self.note_frames[0],self.note_frames[1],amount)
         if prop is not None:
             size = prop.size().scaled(QSize(self.width()-6, self.height()-6), Qt.AspectRatioMode.KeepAspectRatio)
             target = QRectF((self.width()-size.width())/2, self.height()-size.height()-self.bottom_padding, size.width(), size.height())
             p.drawPixmap(target, prop, QRectF(prop.rect())); p.end(); return
         if self.level_up.active:
-            self.level_up.draw(p,character_frames(self.character));p.end();return
+            self.level_up.draw(p,self.motion_frames());p.end();return
         p.translate(self.subpixel, self.bob)
         p.translate(self.width() / 2, self.height() - 4)
         p.rotate(self.sway)
         p.scale(self.scale_x, self.scale_y)
         p.translate(-self.width() / 2, -self.height() + 4)
-        frames = character_frames(self.character)
-        pixmap = self.pixmap if self.frame_index is None else frames[self.frame_index]
+        pixmap = self.pixmap if self.frame_index is None else self.pose_frame(self.frame_index)
         if self.costumes is not None:
             pixmap=self.costumes.compose(pixmap,self.character,24 if self.frame_index is None else self.frame_index)
         if self.flipped and (self.frame_index is None or self.frame_index < 24):
-            pixmap = pixmap.transformed(QTransform().scale(-1, 1))
+            pixmap = mirrored_frame(pixmap)
         from .walk_animation import WALK_BLEND_SECONDS
-        duration=WALK_BLEND_SECONDS if self.frame_index is not None and 16<=self.frame_index<24 and self.previous_frame is not None and 16<=self.previous_frame<24 else .085
+        duration=WALK_BLEND_SECONDS if self.frame_index is not None and 16<=self.frame_index<24 and self.previous_frame is not None and 16<=self.previous_frame<24 else POSE_BLEND_SECONDS
         blend = min(1.0, max(0.0, (time.monotonic() - self.frame_changed_at) / duration))
         if self.previous_frame is not None and self.frame_index is not None and blend < 1:
-            previous = frames[self.previous_frame]
+            previous = self.pose_frame(self.previous_frame)
             if self.costumes is not None:
                 previous=self.costumes.compose(previous,self.character,self.previous_frame)
             if self.previous_flipped and self.previous_frame < 24:
-                previous = previous.transformed(QTransform().scale(-1, 1))
+                previous = mirrored_frame(previous)
             pixmap = blend_frames(previous, pixmap, blend)
         size = pixmap.size().scaled(QSize(self.width() - 6, self.height() - 6), Qt.AspectRatioMode.KeepAspectRatio)
         target = QRectF((self.width() - size.width()) / 2,
@@ -501,8 +541,6 @@ class Panel(QMainWindow):
     preview_requested = Signal()
     connect_requested = Signal()
     sample_requested = Signal()
-    pause_requested = Signal()
-    hide_requested = Signal()
     clear_history_requested = Signal()
     dialogue_requested = Signal()
     reminders_requested = Signal()
@@ -633,20 +671,8 @@ class Panel(QMainWindow):
         self.event_summary.setStyleSheet("font-size: 12px; color: #65766b; padding-top: 5px;")
         content.addWidget(self.event_summary)
         layout.addWidget(calendar)
-        row = QHBoxLayout()
-        row.addWidget(label("今は、静かに。", "section"))
-        row.addStretch()
         self.mode_label = label("通常モード", "muted")
-        row.addWidget(self.mode_label)
-        layout.addLayout(row)
-        controls = QHBoxLayout()
-        self.pause_button = button("1時間おやすみ", self.pause_requested.emit)
-        self.share_button = button("画面共有モード", self.hide_requested.emit)
-        self.share_button.setToolTip("すべての表示と通知を停止します。トレイから解除できます。")
-        controls.addWidget(self.pause_button)
-        controls.addWidget(self.share_button)
-        layout.addLayout(controls)
-        layout.addWidget(label("おやすみ中は予定通知も停止。画面共有モードはトレイから解除できます。", "muted", True))
+        layout.addWidget(self.mode_label)
         layout.addStretch()
         footer = QHBoxLayout()
         footer.addWidget(label("外部AIなし · 予定と設定はこのPCの中に", "muted"))
@@ -728,7 +754,7 @@ class Panel(QMainWindow):
         self.snap_spin.valueChanged.connect(lambda value: self.update_setting('snap_distance', value))
         chooser.addWidget(self.snap_spin)
         chooser.addWidget(button('表情・通知のプレビュー', self.preview_requested.emit))
-        chooser.addWidget(label("静かな時間や別の設定画面を開いている間も歩きます。呼び出し・吹き出しの操作・連打への反応中と、おやすみ中は止まります。", "muted", True))
+        chooser.addWidget(label("静かな時間や別の設定画面を開いている間も歩きます。呼び出し・吹き出しの操作・連打への反応中は止まります。", "muted", True))
         layout.addWidget(card)
         card = QFrame(objectName="card")
         form = box(card, 18, 11)
@@ -1757,7 +1783,8 @@ class Controller(QObject):
                        or preset[2] is not None and self.settings.interval != preset[2]):
             self.settings.comfort_preset = 'custom'
         self.engine = Engine(self.settings, self.path / "history.json", dialogue=self.dialogue)
-        self.editor = None
+        self.dialogue_watcher = QFileSystemWatcher([str(self.path)], self)
+        self.dialogue_watcher.directoryChanged.connect(self.reload_dialogue)
         self.reminder_editor = None
         self.context_editor = None
         self.condition_timeline = ConditionTimeline()
@@ -1797,6 +1824,7 @@ class Controller(QObject):
         self.events = []
         self.connected = False
         self.weekly_events = None
+        self.calendar_poll_deferred = False
         self.daily_events = None
         self.usage = None
         self.context_values = {}
@@ -1817,7 +1845,6 @@ class Controller(QObject):
         self.mail_burst_notice = None
         self.unread_count = None
         self.unread_at = None
-        self.hidden = False
         self.user_hidden = False
         self.busy = False
         self.generation = 0
@@ -1834,8 +1861,6 @@ class Controller(QObject):
         self.panel.sample_requested.connect(self.sample)
         self.panel.preview_requested.connect(self.show_preview)
         self.panel.preset_requested.connect(self.apply_preset)
-        self.panel.pause_requested.connect(self.pause)
-        self.panel.hide_requested.connect(self.share)
         self.panel.clear_history_requested.connect(self.clear_activity)
         self.resident.clicked.connect(self.show_message)
         self.resident.dragged.connect(self.drag_character)
@@ -1847,20 +1872,19 @@ class Controller(QObject):
         self.menu = QMenu()
         self.visibility_action = self.menu.addAction("キャラを非表示", self.toggle_visibility)
         self.menu.addAction("設定を開く", self.show_panel)
-        self.menu.addAction("会話を編集", self.show_dialogue_editor)
-        self.menu.addAction("通知を登録・編集", self.show_reminder_editor)
-        self.menu.addAction('休日・対象ファイル・話題の表示',self.show_context_options)
-        self.topic_menu=self.menu.addMenu('直前の話題')
+        self.edit_menu = self.menu.addMenu('編集・設定')
+        self.edit_menu.addAction("会話を編集（別ツール）", self.show_dialogue_editor)
+        self.edit_menu.addAction("通知を登録・編集", self.show_reminder_editor)
+        self.edit_menu.addAction('休日・対象ファイル・話題の表示',self.show_context_options)
+        self.topic_menu=self.edit_menu.addMenu('直前の話題')
         self.topic_menu.addAction('今日はこの話題を休む',lambda:self.change_topic_preference('mute'))
         self.topic_menu.addAction('この話題を減らす',lambda:self.change_topic_preference('reduce'))
         self.topic_menu.addAction('この話題の表示設定を戻す',lambda:self.change_topic_preference('reset'))
         self.menu.aboutToShow.connect(self.refresh_topic_menu)
-        self.pause_action = self.menu.addAction("1時間おやすみ", self.pause)
-        self.share_action = self.menu.addAction("画面共有モード", self.share)
+        self.edit_menu.addSeparator()
+        self.edit_menu.addAction("Outlookから切断", self.disconnect)
         self.menu.addSeparator()
-        self.menu.addAction("Outlookから切断", self.disconnect)
-        self.menu.addSeparator()
-        self.menu.addAction("Yohakuを終了", self.request_quit)
+        self.quit_action = self.menu.addAction("Yohakuを終了", self.request_quit)
         self.bubble.call_dismiss.resident = self.resident
         self.resident.context_requested.connect(lambda _: self.open_choices())
         self.bubble.call_requested.connect(self.open_choices)
@@ -1880,11 +1904,7 @@ class Controller(QObject):
         self.file_drop_service = FileDropController(self)
         from .growth_ui import GrowthService
         self.growth_service = GrowthService(self)
-        self.menu.insertAction(self.pause_action, self.menu.addAction('一緒に過ごした記録・衣装',self.growth_service.show))
-        self.panel.share_button.setEnabled(QSystemTrayIcon.isSystemTrayAvailable())
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            self.panel.share_button.setToolTip("画面共有モードにはシステムトレイが必要です。")
-            self.share_action.setEnabled(False)
+        self.menu.insertAction(self.quit_action, self.menu.addAction("一緒に過ごした記録・衣装", self.growth_service.show))
         self.position()
         self.resident.show()
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -1896,7 +1916,7 @@ class Controller(QObject):
         self.poll_timer.timeout.connect(self.poll)
         self.poll_timer.start(120000)
         self.animation_timer = QTimer(self)
-        self.animation_timer.setInterval(16)
+        self.animation_timer.setInterval(MOTION_TICK_MS)
         self.animation_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.animation_timer.timeout.connect(self.animate)
         self.activity_timer = QTimer(self)
@@ -1918,7 +1938,7 @@ class Controller(QObject):
         self.app.screenAdded.connect(self.position)
         self.app.screenRemoved.connect(self.position)
         if self.settings.outlook_enabled:
-            QTimer.singleShot(700, self.refresh)
+            QTimer.singleShot(700, self.poll)
 
     def tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -1933,9 +1953,7 @@ class Controller(QObject):
         self.apply_visibility()
 
     def toggle_visibility(self):
-        if self.hidden:
-            self.share()  # A tray click is an explicit request to leave sharing mode.
-        elif self.user_hidden:
+        if self.user_hidden:
             self.user_hidden = False
             self.engine.last_display = datetime.now().astimezone()
             self.apply_visibility()
@@ -1943,7 +1961,7 @@ class Controller(QObject):
             self.hide_character()
 
     def apply_visibility(self):
-        visible = not self.hidden and not self.user_hidden
+        visible = not self.user_hidden
         self.resident.setVisible(visible)
         if not visible:
             if self.file_drop_service.print_dialog:
@@ -1951,20 +1969,36 @@ class Controller(QObject):
             self.file_drop_service.hide_editors()
             self.bubble.hide()
             self.history_window.hide()
+            if self.growth_service.window:
+                self.growth_service.window.hide()
             self.panel.hide()
             if self.context_editor: self.context_editor.hide()
-            if self.editor:
-                self.editor.hide()
             if self.preview:
                 self.preview.hide()
             if self.reminder_editor:
                 self.reminder_editor.hide()
+            from .props import pose_art
+            self.resident.note_frames = ()
+            self.resident.pickup_frame = None
+            character_frames.cache_clear()
+            character_front_frames.cache_clear()
+            mirrored_frame.cache_clear()
+            pose_art.cache_clear()
+            self.growth_service.release_costumes()
+            QPixmapCache.clear()
+            self.bubble.timer.stop()
+        else:
+            self.next_context_scan = 0
+            self.growth_service.apply_costumes()
+        self.configure_mail()
         self.visibility_action.setText("キャラを非表示" if visible else "キャラを表示")
-        self.tray.setToolTip("Yohaku — " + ("画面共有モード中" if self.hidden else "非表示 · 左クリックで表示" if self.user_hidden else "左クリックで非表示 / 右クリックでメニュー"))
+        self.tray.setToolTip("Yohaku — " + ("非表示 · 左クリックで表示" if self.user_hidden else "左クリックで非表示 / 右クリックでメニュー"))
         self.update_mode()
         self.update_animation_policy()
         if visible:
             self.resume_reaction()
+            if self.calendar_poll_deferred:
+                self.poll()
 
     def show_panel(self):
         self.panel.show()
@@ -1999,11 +2033,6 @@ class Controller(QObject):
             self.show_panel()
             return
         if self.context_editor is not None and not self.context_editor.close(): return
-        if self.editor is not None and self.editor.dirty:
-            self.editor.show()
-            self.editor.raise_()
-            if not self.editor.close():
-                return
         if self.reminder_editor is not None and self.reminder_editor.dirty:
             self.reminder_editor.show()
             self.reminder_editor.raise_()
@@ -2029,16 +2058,22 @@ class Controller(QObject):
         self.reminder_editor.activateWindow()
 
     def show_dialogue_editor(self):
-        if self.editor is None:
-            from .dialogue_editor import DialogueEditor
-            self.editor = DialogueEditor(self.dialogue,self.engine.context_options)
-            self.editor.setWindowIcon(self.brand_icon)
-            self.editor.saved.connect(self.dialogue_saved)
-        elif not self.editor.dirty:
-            self.editor.revert()
-        self.editor.show()
-        self.editor.raise_()
-        self.editor.activateWindow()
+        if getattr(sys, 'frozen', False):
+            program = str(Path(sys.executable).with_name('YohakuContentEditor.exe'))
+            args = []
+        else:
+            program = sys.executable
+            args = [str(Path(__file__).resolve().parents[1] / 'content_editor_main.py')]
+        started, _ = QProcess.startDetached(program, args + ['--dialogue', '--content-root', str(self.path / 'content')])
+        if not started:
+            QMessageBox.warning(self.panel, '会話の編集', '同梱の会話エディタを起動できませんでした。')
+
+    def reload_dialogue(self, *_):
+        try:
+            if self.dialogue.reload_if_changed():
+                self.dialogue_saved()
+        except (OSError, DialogueError) as error:
+            self.panel.saved_label.setText(f'会話の変更を読み込めませんでした。{error}')
 
     def refresh_topic_menu(self):
         rule=self.dialogue.rule(self.engine.last_category)
@@ -2071,11 +2106,10 @@ class Controller(QObject):
         self.condition_timeline=ConditionTimeline()
         self.engine.consumed_events.clear()
         self.refresh_context_metrics(datetime.now().astimezone())
-        if self.editor: self.editor.refresh_targets()
         if self.reminder_editor and not self.reminder_editor.dirty: self.reminder_editor.revert()
 
     def show_preview(self):
-        if self.hidden or self.user_hidden:
+        if self.user_hidden:
             self.panel.mode_label.setText('非表示中はプレビューも表示しません')
             return
         if self.preview is None:
@@ -2115,8 +2149,6 @@ class Controller(QObject):
         for key, value in values.items():
             setattr(self.settings, key, value)
         self.panel.sync_behavior()
-        if self.editor is not None and not self.editor.dirty:
-            self.editor.revert()
         self.engine.last_display = datetime.now().astimezone()
         self.update_animation_policy()
         self.panel.saved_label.setText('会話と動きのプリセットを保存しました。')
@@ -2174,7 +2206,9 @@ class Controller(QObject):
             self.panel.saved_label.setText("移動しましたが、位置を保存できませんでした。")
 
     def position(self, *args):
-        area = self.resident_area()
+        self.position_in_area(self.resident_area())
+
+    def position_in_area(self, area):
         lower = area.left() + 12
         upper = max(lower, area.right() - self.resident.width() - 20)
         if self.motion_x is None:
@@ -2188,7 +2222,8 @@ class Controller(QObject):
         point = QPoint(math.floor(self.motion_x), self.motion_y)
         if point != self.resident.pos():
             self.resident.move(point)
-        for bubble in (self.bubble,):
+        bubble = self.bubble
+        if bubble.isVisible():
             if bubble.available_height != area.height() - 16:
                 bubble.resize_text(area.height() - 16)
             x = self.resident.x() + self.resident.width() / 2 - bubble.width() / 2
@@ -2205,14 +2240,13 @@ class Controller(QObject):
             tail_x = max(24, min(bubble.width() - 24, self.resident.x() + self.resident.width() / 2 - x))
             if tail_x != bubble.tail_x:
                 bubble.tail_x = tail_x
-                if bubble.isVisible():
-                    bubble.update()
+                bubble.update()
 
     def update_animation_policy(self):
         self.resident.prop_animation_enabled = self.settings.animation
         self.resident.sync_note_animation()
         now = datetime.now().astimezone()
-        enabled = self.settings.animation and not self.hidden and not self.user_hidden
+        enabled = self.settings.animation and not self.user_hidden
         enabled = enabled and not (self.engine.paused_until and now < self.engine.paused_until)
         if enabled:
             if not self.animation_timer.isActive():
@@ -2237,9 +2271,8 @@ class Controller(QObject):
             self.resident.update()
 
     def animate(self):
-        now_wall = datetime.now().astimezone()
-        if (not self.settings.animation or self.hidden or self.user_hidden
-                or self.engine.paused_until and now_wall < self.engine.paused_until):
+        if (not self.settings.animation or self.user_hidden
+                or self.engine.paused_until and datetime.now().astimezone() < self.engine.paused_until):
             self.update_animation_policy()
             return
         now = time.monotonic()
@@ -2275,10 +2308,17 @@ class Controller(QObject):
             self.resident.previous_flipped = self.resident.flipped
             self.resident.frame_changed_at = now
             self.resident.frame_index = frame
+        # Keep the short frame blends and the approach to each step smooth.
+        # Only slow down the timer while the stationary pose is breathing.
+        blending = (self.resident.previous_frame is not None
+                    and now - self.resident.frame_changed_at < POSE_BLEND_SECONDS)
+        interval = IDLE_TICK_MS if self.motion.phase == 'idle' and not blending else MOTION_TICK_MS
+        if interval != self.animation_timer.interval():
+            self.animation_timer.setInterval(interval)
         self.resident.flipped = frame < 24 and self.motion.facing < 0
         (self.resident.bob, self.resident.sway,
          self.resident.scale_x, self.resident.scale_y) = self.motion.pose()
-        self.position()
+        self.position_in_area(area)
         # Present the pose immediately after the native window move, as one tick.
         self.resident.repaint()
 
@@ -2313,6 +2353,12 @@ class Controller(QObject):
     def sample_context(self):
         if not self.settings.context_enabled or self.usage is None:
             return
+        # Change cadence at a sample boundary so rapid show/hide never postpones
+        # the next observation beyond the usage ledger's 15-second gap limit.
+        background = self.user_hidden
+        interval = 10000 if background else 5000
+        if self.context_timer.interval() != interval:
+            self.context_timer.setInterval(interval)
         now = datetime.now().astimezone()
         clock = time.monotonic()
         dt, self.last_usage_time = clock - self.last_usage_time, clock
@@ -2333,19 +2379,29 @@ class Controller(QObject):
                 self.panel.context_status.setText('集計を保存できません。現在の起動中だけ集計しています。')
         if clock >= self.next_context_scan and not self.context_busy:
             self.next_context_scan = clock + 60
-            self.context_busy = True
+            from .growth import visible_app_count
+            probes = [('open_office_files', office_file_count), ('desktop_files', desktop_file_count),
+                      ('visible_apps', visible_app_count)]
+            if background and not self.panel.isVisible():
+                needed = self.growth_service.trophy_metrics()
+                probes = [(name, probe) for name, probe in probes if name in needed]
+            self.context_busy = bool(probes)
             generation = self.context_generation
             def worker():
                 values = {}
-                from .growth import visible_app_count
-                for key, provider in (('open_office_files', office_file_count), ('desktop_files', desktop_file_count), ('visible_apps',visible_app_count)):
+                for key, provider in probes:
                     try:
                         values[key] = provider()
                     except Exception:
                         values[key] = None
                 self.context_bridge.result.emit(generation, values, '')
-            threading.Thread(target=worker, daemon=True).start()
+            if probes:
+                threading.Thread(target=worker, daemon=True).start()
+            else:
+                self.context_values = {}
         self.refresh_context_metrics(now)
+        if background and not self.panel.isVisible():
+            return
         metrics = self.engine.context
         active, idle = metrics.get('daily_active_minutes'), metrics.get('idle_minutes')
         self.panel.context_status.setText('操作あり 約{}分 / 操作なし経過 約{}分 · アプリ起動中の推定値'.format(
@@ -2412,7 +2468,11 @@ class Controller(QObject):
 
     def configure_mail(self):
         self.settings.mail_show_senders = False
-        configuration = (self.settings.outlook_enabled, self.settings.mail_enabled)
+        background = self.user_hidden
+        enabled = self.settings.outlook_enabled and self.settings.mail_enabled
+        if enabled and background:
+            enabled = 'unread_mail_count' in self.growth_service.trophy_metrics()
+        configuration = (enabled, background)
         if configuration == self.mail_configuration:
             return
         self.mail_configuration = configuration
@@ -2422,13 +2482,15 @@ class Controller(QObject):
         if self.mail_watcher:
             self.mail_watcher.stop()
             self.mail_watcher = None
-        if not (self.settings.outlook_enabled and self.settings.mail_enabled):
-            self.panel.mail_status.setText('受信通知は停止中です。Outlook接続と新着通知の設定を確認してください。')
+        if not enabled:
+            self.panel.mail_status.setText('非表示中 · 新着通知は休止しています。' if background else
+                                          '受信通知は停止中です。Outlook接続と新着通知の設定を確認してください。')
             return
         generation = self.mail_generation
         self.mail_watcher = OutlookMailWatcher(
             lambda payload: self.mail_bridge.result.emit(generation, payload, ''),
-            lambda status: self.mail_bridge.result.emit(generation, None, status))
+            lambda status: self.mail_bridge.result.emit(generation, None, status),
+            unread_only=background)
         self.mail_watcher.start()
 
     def mail_result(self, generation, payload, status):
@@ -2442,9 +2504,10 @@ class Controller(QObject):
             count = payload['unread_count']
             self.unread_count = count if type(count) is int and count >= 0 else None
             self.unread_at = now if self.unread_count is not None else None
-            self.refresh_context_metrics(now)
+            if not (self.user_hidden):
+                self.refresh_context_metrics(now)
             return  # Counts are conversation context, never an immediate notice.
-        if not (self.settings.mail_enabled and self.settings.outlook_enabled) or self.hidden or self.user_hidden or is_quiet(now, self.settings) or (self.engine.paused_until and now < self.engine.paused_until):
+        if not (self.settings.mail_enabled and self.settings.outlook_enabled) or self.user_hidden or is_quiet(now, self.settings) or (self.engine.paused_until and now < self.engine.paused_until):
             return
         rule = self.dialogue.rule('mail_received')
         if rule is None or not rule['enabled']:
@@ -2512,7 +2575,7 @@ class Controller(QObject):
             return
         if self.bubble.isVisible() and self.bubble.current in ('one_shot', 'file_drop', 'shelf'):
             return
-        if self.hidden or self.user_hidden or self.pending_reaction is not None:
+        if self.user_hidden or self.pending_reaction is not None:
             return
         now = datetime.now().astimezone()
         self.refresh_context_metrics(now)
@@ -2539,6 +2602,8 @@ class Controller(QObject):
         self.resident.flipped = False
         self.resident.previous_frame = previous if self.animation_timer.isActive() and previous != frame else None
         self.resident.frame_changed_at = time.monotonic()
+        if self.resident.previous_frame is not None:
+            self.animation_timer.setInterval(MOTION_TICK_MS)
         self.resident.update()
         if reacting:
             self.static_pose_timer.stop()
@@ -2575,7 +2640,7 @@ class Controller(QObject):
             QTimer.singleShot(0, self.resume_reaction)
 
     def resume_reaction(self):
-        if (self.pending_reaction is None or self.hidden or self.user_hidden
+        if (self.pending_reaction is None or self.user_hidden
                 or self.bubble.isVisible() or self.history_window.isVisible() or self.panel.isVisible()):
             return
         self.motion.react(self.pending_reaction.expression, seconds=float('inf'))
@@ -2598,7 +2663,7 @@ class Controller(QObject):
             self.resident.update()
 
     def open_choices(self):
-        if self.hidden or self.user_hidden:
+        if self.user_hidden:
             return
         if self.bubble.isVisible() and self.bubble.kind == 'menu' and self.bubble.current != 'one_shot':
             self.bubble.timer.stop()
@@ -2617,7 +2682,7 @@ class Controller(QObject):
         self.position()
 
     def save_one_shot(self):
-        if self.hidden or self.user_hidden or self.bubble.current != 'one_shot' or not self.bubble.isVisible():
+        if self.user_hidden or self.bubble.current != 'one_shot' or not self.bubble.isVisible():
             return
         now = datetime.now().astimezone()
         self.bubble.refresh_one_shot_bounds(now)
@@ -2639,7 +2704,7 @@ class Controller(QObject):
         self.bubble.resize_text();self.position()
 
     def select_content(self, key):
-        if self.hidden or self.user_hidden:
+        if self.user_hidden:
             return
         now = datetime.now().astimezone()
         self.engine.last_display = now
@@ -2808,6 +2873,7 @@ class Controller(QObject):
         self.resident.set_character(self.settings.character)
         if hasattr(self,'growth_service'):
             self.growth_service.apply_costumes()
+            self.configure_mail()
         self.icon = QIcon(character_pixmap(self.settings.character))
         self.panel.setWindowIcon(self.brand_icon)
         self.tray.setIcon(self.icon)
@@ -2835,8 +2901,6 @@ class Controller(QObject):
                 self.panel.refresh_dialogue()
                 self.panel.saved_label.setText(f'会話の間隔を保存できませんでした。{error}')
                 return
-            if self.editor is not None and not self.editor.dirty:
-                self.editor.revert()
         if key == "character":
             self.apply_character()
         if key in ("animation", "walking", "quiet_start", "quiet_end"):
@@ -2952,8 +3016,18 @@ class Controller(QObject):
         self.panel.connect_button.setText("Outlookに接続")
 
     def poll(self):
-        if self.settings.outlook_enabled:
-            self.refresh()
+        self.calendar_poll_deferred = False
+        if not self.settings.outlook_enabled:
+            return
+        if (self.user_hidden) and not self.panel.isVisible():
+            calendar_metrics = {'weekly_events', 'daily_events', 'next_event_minutes',
+                                'daily_meeting_minutes', 'consecutive_meetings', 'next_meeting_gap_minutes',
+                                'remaining_meetings', 'completed_meetings', 'remaining_meeting_minutes',
+                                'overlapping_meetings', 'next_meeting_duration_minutes'}
+            if calendar_metrics.isdisjoint(self.growth_service.trophy_metrics()):
+                self.calendar_poll_deferred = True
+                return
+        self.refresh()
 
     def tick(self):
         now = datetime.now().astimezone()
@@ -2974,11 +3048,15 @@ class Controller(QObject):
         if self.engine.paused_until and now >= self.engine.paused_until:
             self.engine.paused_until = None
             self.update_mode()
+        if self.user_hidden:
+            if not self.context_timer.isActive():
+                self.refresh_context_metrics(now)
+            return
         self.update_animation_policy()
         self.refresh_context_metrics(now)
         if self.bubble.isVisible() and self.bubble.current in ('one_shot', 'file_drop'):
             return  # Keep scheduled messages from replacing unfinished input.
-        departure = self.engine.departure_notice(now, self.hidden or self.user_hidden, system_uptime_seconds)
+        departure = self.engine.departure_notice(now, self.user_hidden, system_uptime_seconds)
         if departure:
             self.resident.level_up.cancel()
             try:
@@ -2993,8 +3071,8 @@ class Controller(QObject):
             return
         fresh = self.connected_at is not None and (now - self.connected_at).total_seconds() < 300
         try:
-            notice = self.engine.next_notice(now, self.events, self.hidden or self.user_hidden, self.connected and fresh,
-                                             allow_chatter=not (self.pending_reaction is not None or self.interaction.isVisible() or self.panel.isVisible() or self.history_window.isVisible() or (self.editor is not None and self.editor.isVisible()) or (self.reminder_editor is not None and self.reminder_editor.isVisible()) or (self.context_editor is not None and self.context_editor.isVisible())),
+            notice = self.engine.next_notice(now, self.events, self.user_hidden, self.connected and fresh,
+                                             allow_chatter=not (self.pending_reaction is not None or self.interaction.isVisible() or self.panel.isVisible() or self.history_window.isVisible() or (self.reminder_editor is not None and self.reminder_editor.isVisible()) or (self.context_editor is not None and self.context_editor.isVisible())),
                                              allow_reminders=not (self.pending_reaction is not None or self.bubble.isVisible() and self.bubble.current!='shelf'))
         except OSError:
             self.panel.calendar_detail.setText("通知履歴を保存できません。保存先の権限をご確認ください。")
@@ -3013,39 +3091,15 @@ class Controller(QObject):
                 self.position()
 
     def sample(self):
-        if self.hidden or self.user_hidden:
+        if self.user_hidden:
             self.panel.mode_label.setText("非表示中は通知を表示しません")
             return
         self.bubble.display(Notice("通知のプレビュー · 実際の予定ではありません", (self.engine.phrase("meeting") or self.engine.phrase("reminder_disabled")), True))
         self.motion.react(self.dialogue.rule("meeting")["expression"])
         self.position()
 
-    def pause(self):
-        self.engine.paused_until = None if self.engine.paused_until else datetime.now().astimezone() + timedelta(hours=1)
-        self.bubble.hide()
-        self.update_mode()
-        self.update_animation_policy()
-
     def update_mode(self):
-        paused = self.engine.paused_until
-        text = "おやすみを解除" if paused else "1時間おやすみ"
-        self.panel.pause_button.setText(text)
-        self.pause_action.setText(text)
-        self.panel.mode_label.setText("画面共有モード" if self.hidden else (f"{paused:%H:%M}までおやすみ" if paused else "キャラは非表示" if self.user_hidden else "通常モード"))
-
-    def share(self):
-        if self.context_editor: self.context_editor.hide()
-        self.hidden = not self.hidden
-        self.bubble.hide()
-        self.interaction.hide()
-        self.history_window.hide()
-        if not self.hidden:
-            self.user_hidden = False
-        self.apply_visibility()
-        self.share_action.setText("画面共有モードを解除" if self.hidden else "画面共有モード")
-        self.panel.share_button.setText("画面共有モードを解除" if self.hidden else "画面共有モード")
-        self.update_mode()
-        self.update_animation_policy()
+        self.panel.mode_label.setText("キャラは非表示" if self.user_hidden else "通常モード")
 
 
 def create_application():

@@ -267,7 +267,7 @@ class DialogueEditor(QMainWindow):
             elif isinstance(widget, QCheckBox): widget.toggled.connect(self.update_options)
             elif isinstance(widget, QTimeEdit): widget.timeChanged.connect(self.update_options)
             else: widget.currentIndexChanged.connect(self.update_options)
-        form.addRow(label('静かな時間・おやすみ・非表示中の停止は通常の設定に従います。', 'muted', True))
+        form.addRow(label('静かな時間・非表示中の停止は通常の設定に従います。', 'muted', True))
         self.profile_key = QComboBox()
         self.profile_key.addItems(list(CHARACTERS.values()))
         self.profile_voice = QComboBox()
@@ -553,6 +553,14 @@ class DialogueEditor(QMainWindow):
         return True
 
     def revert(self):
+        try:
+            self.store.reload_if_changed()
+        except (OSError, DialogueError) as error:
+            self.status.setText(f'再読み込みできませんでした。{error}')
+            return
+        from .context_options import ContextOptionsStore
+        self.context_options = ContextOptionsStore(self.context_options.path)
+        self.refresh_targets()
         self.draft = deepcopy(self.store.data)
         self.populate()
         self.status.setText('保存済みの内容に戻しました。')
