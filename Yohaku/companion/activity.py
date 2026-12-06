@@ -9,6 +9,7 @@ from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import ntpath
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -48,7 +49,44 @@ class FileSnapshot(list):
                      for source in sorted(self.incomplete_sources))
 
 
-def opened_file_snapshot() -> list[FileObservation]:
+def recent_observations(folder, cache, read_target):
+    # DirEntry.stat uses the directory enumeration metadata on Windows.
+    entries = []
+    with os.scandir(folder) as directory:
+        for entry in directory:
+            if not entry.name.lower().endswith(".lnk"):
+                continue
+            try:
+                stat = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            entries.append((stat.st_mtime_ns, entry.path, stat.st_size, stat.st_ctime_ns))
+
+    current = {}
+    observations = []
+    for modified, path, size, created in sorted(entries, reverse=True)[:1000]:
+        signature = (path, modified, size, created)
+        if signature in cache:
+            observation = cache[signature]
+        else:
+            try:
+                target, attributes = read_target(path)
+                name = ntpath.basename(target) if target else ""
+                observation = None
+                if name and not (attributes and int(attributes[0]) & 0x10):
+                    observation = FileObservation(target, name, "Windowsの最近使ったファイル",
+                                                  datetime.fromtimestamp(modified / 1e9, timezone.utc))
+            except Exception:
+                continue  # A busy or unreadable link must be retried.
+        current[signature] = observation
+        if observation is not None:
+            observations.append(observation)
+    cache.clear()
+    cache.update(current)
+    return observations
+
+
+def opened_file_snapshot(recent_cache=None) -> list[FileObservation]:
     if sys.platform != "win32":
         raise RuntimeError("ファイル履歴はWindowsで利用できます。")
     import pythoncom
@@ -83,25 +121,12 @@ def opened_file_snapshot() -> list[FileObservation]:
                 continue  # Never start an Office instance.
         try:
             recent = Path(shell.SHGetFolderPath(0, shellcon.CSIDL_RECENT, 0, 0))
-            shortcuts = []
-            for path in recent.glob("*.lnk"):
-                try:
-                    shortcuts.append((path.stat().st_mtime, path))
-                except OSError:
-                    continue
-            for modified, path in sorted(shortcuts, key=lambda pair: pair[0], reverse=True)[:1000]:
-                try:
-                    link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
-                    link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
-                    target, attributes = link.GetPath(4)  # SLGP_RAWPATH; no Resolve.
-                    if not target or (attributes and int(attributes[0]) & 0x10):
-                        continue  # Cached directory attribute; do not stat the target.
-                    name = ntpath.basename(target)
-                    if name:
-                        result.append(FileObservation(target, name, "Windowsの最近使ったファイル",
-                                                      datetime.fromtimestamp(modified, timezone.utc).astimezone()))
-                except Exception:
-                    continue
+            def read_target(path):
+                link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+                link.QueryInterface(pythoncom.IID_IPersistFile).Load(path)
+                return link.GetPath(4)  # SLGP_RAWPATH; never resolve a network target.
+
+            result.extend(recent_observations(recent, recent_cache if recent_cache is not None else {}, read_target))
         except Exception:
             if not result:
                 raise RuntimeError("ファイル履歴を確認できません。最近使ったファイルとOfficeの状態をご確認ください。") from None
@@ -241,7 +266,8 @@ class FileTracker:
             if previous is None or abs((stamp - previous).total_seconds()) > 15:
                 additions.append(item)
                 recorded[key] = stamp
-        self.history.append(additions, now)
+        if additions:
+            self.history.append(additions, now)
         # Commit deduplication and baselines only after the DB transaction.
         retained = {key: source for key, source in self.office_sources.items() if source in incomplete}
         retained.update({key: item.source for key, item in office.items()})

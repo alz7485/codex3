@@ -24,15 +24,41 @@ def session_locked():
     """Read session availability without collecting input or desktop content."""
     if sys.platform != 'win32': return False
     from ctypes import wintypes
-    user = ctypes.WinDLL('user32', use_last_error=True)
+    import win32ts
+    import pywintypes
+    try:
+        connection = win32ts.WTSQuerySessionInformation(win32ts.WTS_CURRENT_SERVER_HANDLE,
+                                                        win32ts.WTS_CURRENT_SESSION, win32ts.WTSConnectState)
+    except pywintypes.error:
+        return True
+    if connection != win32ts.WTSActive:
+        return True
+    user = ctypes.windll.user32
+    kernel = ctypes.windll.kernel32
+    user.GetThreadDesktop.argtypes = [wintypes.DWORD]
+    user.GetThreadDesktop.restype = wintypes.HANDLE
     user.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     user.OpenInputDesktop.restype = wintypes.HANDLE
-    user.SwitchDesktop.argtypes = [wintypes.HANDLE]; user.SwitchDesktop.restype = wintypes.BOOL
+    user.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                               wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
     user.CloseDesktop.argtypes = [wintypes.HANDLE]
-    handle = user.OpenInputDesktop(0, False, 0x0100)
-    if not handle: return True
-    try: return not bool(user.SwitchDesktop(handle))
-    finally: user.CloseDesktop(handle)
+
+    def desktop_name(handle):
+        name = ctypes.create_unicode_buffer(256)
+        size = wintypes.DWORD()
+        if handle and user.GetUserObjectInformationW(handle, 2, name, ctypes.sizeof(name), ctypes.byref(size)):
+            return name.value
+
+    # Compare desktop names within this process's window station. SwitchDesktop
+    # activates a desktop and must never be used just to observe the lock state.
+    active = user.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+    if not active:
+        return True
+    try:
+        current = desktop_name(user.GetThreadDesktop(kernel.GetCurrentThreadId()))
+        return not current or current != desktop_name(active)
+    finally:
+        user.CloseDesktop(active)
 
 
 def visible_app_count():

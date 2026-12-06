@@ -191,8 +191,8 @@ def box(parent=None, margins=0, spacing=10):
 
 
 CHARACTER_ART = Path(__file__).parent / "assets" / "characters"
-MOTION_TICK_MS = 16
-IDLE_TICK_MS = 50
+MOTION_TICK_MS = 33
+IDLE_TICK_MS = 100
 POSE_BLEND_SECONDS = 0.085
 
 
@@ -2319,8 +2319,8 @@ class Controller(QObject):
         (self.resident.bob, self.resident.sway,
          self.resident.scale_x, self.resident.scale_y) = self.motion.pose()
         self.position_in_area(area)
-        # Present the pose immediately after the native window move, as one tick.
-        self.resident.repaint()
+        # Let Qt combine the native move and pose into one paint event.
+        self.resident.update()
 
     def configure_context(self):
         self.context_generation += 1
@@ -2814,6 +2814,7 @@ class Controller(QObject):
 
     def configure_activity(self):
         self.activity_generation += 1
+        self.recent_cache = {}
         self.activity_error = ""
         self.activity_tracker.configure(self.settings.file_logging, datetime.now().astimezone())
         if self.settings.file_logging:
@@ -2829,10 +2830,11 @@ class Controller(QObject):
             return
         self.activity_busy = True
         generation = self.activity_generation
+        recent_cache = self.recent_cache
 
         def worker():
             try:
-                snapshot = opened_file_snapshot()
+                snapshot = opened_file_snapshot(recent_cache)
                 self.activity_bridge.result.emit(generation, snapshot, "")
             except Exception:
                 self.activity_bridge.result.emit(generation, [], "開いたファイルを確認できません。Windowsの実行環境をご確認ください。")

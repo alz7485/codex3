@@ -324,7 +324,7 @@ class GrowthService:
                 and getattr(self,'exp_character',h.settings.character)==h.settings.character)
 
     def show_exp_gain(self,amount):
-        if session_locked():return
+        if self.host.user_hidden or session_locked():return
         self.exp_character=self.host.settings.character
         self.exp_popup.show_gain(amount)
 

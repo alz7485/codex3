@@ -92,14 +92,14 @@ class WalkingPolicyTests(unittest.TestCase):
         c = self.c
         c.settings.walking = False
         self.advance(.4)
-        self.assertEqual(c.animation_timer.interval(), 50)
+        self.assertEqual(c.animation_timer.interval(), 100)
         c.settings.walking = True
         self.advance(.3)
         self.assertIn(c.motion.phase, ('look', 'lean'))
-        self.assertEqual(c.animation_timer.interval(), 16)
+        self.assertEqual(c.animation_timer.interval(), 33)
         self.advance(.6)
         self.assertTrue(c.motion.walking)
-        self.assertEqual(c.animation_timer.interval(), 16)
+        self.assertEqual(c.animation_timer.interval(), 33)
 
     def test_repeated_hides_release_sprites_and_restore_on_each_tray_click(self):
         from companion.ui import character_frames, mirrored_frame

@@ -25,6 +25,24 @@ class FileHistoryTests(unittest.TestCase):
         now = now or self.now
         return self.history.for_day(now.astimezone().date(), now, 2000)
 
+    def test_recent_links_only_reopen_after_change_or_failed_read(self):
+        from companion.activity import recent_observations
+        folder = Path(self.temp.name)
+        link = folder / "report.lnk"
+        link.write_bytes(b"a")
+        read = Mock(side_effect=[OSError(), ("C:/report.pdf", None), ("D:/report.pdf", None)])
+        cache = {}
+        self.assertEqual(recent_observations(folder, cache, read), [])
+        first = recent_observations(folder, cache, read)
+        self.assertEqual(first[0].path, "C:/report.pdf")
+        self.assertEqual(recent_observations(folder, cache, read), first)
+        link.write_bytes(b"changed")
+        self.assertEqual(recent_observations(folder, cache, read)[0].path, "D:/report.pdf")
+        link.unlink()
+        self.assertEqual(recent_observations(folder, cache, read), [])
+        self.assertFalse(cache)
+        self.assertEqual(read.call_count, 3)
+
     def test_disabled_records_nothing_and_does_not_create_database(self):
         self.tracker.ingest([self.file()], self.now)
         self.assertFalse(self.path.exists())
