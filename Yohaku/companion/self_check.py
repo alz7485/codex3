@@ -100,6 +100,20 @@ def check_bundle():
         result=execute('extract',seven,seven_rule,datetime(2026,10,1))
         if not seven.exists() or (Path(result['extracted'])/'seven.txt').read_bytes()!=b'Yohaku 7z':
             raise ValueError('7z archive operation failed')
+        # Exercise unencrypted user archives in the frozen onedir build too.
+        import zipfile
+        for extension in ('.zip', '.7z'):
+            plain = root / ('日本語資料' + extension)
+            if extension == '.zip':
+                with zipfile.ZipFile(plain, 'w', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('./月報/資料.txt', b'plain')
+            else:
+                with py7zr.SevenZipFile(plain, 'w') as archive:
+                    archive.writestr(b'plain', '月報/資料.txt')
+            plain_rule = dict(seven_rule, destination=str(output / extension[1:]), password_template='')
+            result = execute('extract', plain, plain_rule)
+            if not plain.is_file() or (Path(result['extracted'])/'月報/資料.txt').read_bytes() != b'plain':
+                raise ValueError('Plain archive extraction failed: ' + extension)
         from .file_destinations import DestinationStore
         from .destination_editor import DestinationEditor
         targets=DestinationStore(root/'file_destinations.json')

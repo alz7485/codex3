@@ -300,10 +300,23 @@ def archive_members(archive):
         raise FileDropError('解凍は10,000項目・合計1GiBまでです。')
     seen = set(); result = []
     for row in members:
-        name = row.filename
-        path = PurePosixPath(name.rstrip('/'))
-        if (not name or getattr(row, 'orig_filename', name) != name or path.is_absolute() or not path.parts or any(p in ('.', '..') for p in name.rstrip('/').split('/'))
-                or any(c in name for c in ('\\', ':', '\0')) or stat.S_ISLNK(row.external_attr >> 16)
+        # Windows ZIP producers can use backslashes. Validate the original
+        # spelling too: a ZIP reader may already have truncated it at a NUL.
+        original = getattr(row, 'orig_filename', row.filename)
+        name = original.replace('\\', '/')
+        if name != row.filename.replace('\\', '/') or '\0' in original:
+            raise FileDropError('圧縮ファイル内の名前が不正です。')
+        if stat.S_ISLNK(row.external_attr >> 16):
+            raise FileDropError('リンクを含む圧縮ファイルは解凍できません。')
+        name = re.sub(r'^(?:\./)+', '', name)
+        if name in ('', '.') and original.startswith('.') and row.is_dir() and row.file_size == 0:
+            continue  # Explicit archive-root directory, e.g. "./".
+        if name.endswith('/') and row.file_size:
+            raise FileDropError('圧縮ファイル内のフォルダーにファイルデータが含まれています。')
+        parts = name.removesuffix('/').split('/')
+        path = PurePosixPath(name)
+        if (not name or path.is_absolute() or not path.parts or any(p in ('', '.', '..') for p in parts)
+                or ':' in name
                 or any(p.endswith((' ', '.')) or re.fullmatch(r'(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])', p.split('.')[0].rstrip(' .'), re.I) for p in path.parts)
                 or any(c in name for c in '<>"|?*') or any(ord(c) < 32 for c in name)):
             raise FileDropError('解凍先の外へのパスや、対応できない名前・リンクが含まれています。')
@@ -337,7 +350,7 @@ def move_extract(source, rule, now, move_source=True):
                     members = archive_members(archive); written = 0
                     for member, relative in members:
                         output = stage.joinpath(*relative.parts)
-                        if member.is_dir():
+                        if member.is_dir() or member.filename.endswith('\\'):
                             output.mkdir(parents=True, exist_ok=True); continue
                         output.parent.mkdir(parents=True, exist_ok=True)
                         with archive.open(member, pwd=password) as reader, output.open('xb') as writer:
@@ -365,8 +378,17 @@ def move_extract(source, rule, now, move_source=True):
                 raise FileDropError('解凍結果を配置できません。圧縮ファイルは保持しています。') from None
     except FileDropError:
         raise
-    except (OSError, RuntimeError, ValueError, NotImplementedError, pyzipper.BadZipFile):
-        raise FileDropError('解凍できません。パスワード・圧縮データ・空き容量・権限を確認してください。元ファイルは移動していません。') from None
+    except OSError as error:
+        code = getattr(error, 'winerror', None) or error.errno
+        raise FileDropError(f'圧縮ファイルを読み取るか解凍先に書き込む処理で失敗しました（OSエラー {code}）。') from None
+    except NotImplementedError:
+        raise FileDropError('このZIPの圧縮方式には対応していません。') from None
+    except pyzipper.BadZipFile:
+        raise FileDropError('ZIPの構造またはデータの整合性を確認できません。') from None
+    except (RuntimeError, ValueError) as error:
+        if 'password' in str(error).lower():
+            raise FileDropError('このZIPを開くためのパスワードを設定で確認してください。') from None
+        raise FileDropError(f'ZIPデータを展開できませんでした（{type(error).__name__}）。') from None
     return {'path': str(target if move_source else source), 'extracted': str(final),'source_preserved':not move_source}
 
 

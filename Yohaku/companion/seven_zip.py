@@ -51,7 +51,13 @@ def extract_7z(source,stage,password):
             if any(not path.is_file() or path.stat().st_size!=size for path,size in expected.values()):
                 raise FileDropError('7zの解凍結果を確認できません。')
     except FileDropError:raise
-    except Exception:
-        raise FileDropError('7zを解凍できません。パスワード・圧縮データ・対応形式を確認してください。元ファイルは保持しています。') from None
+    except OSError:
+        raise  # The caller reports the filesystem error code for both formats.
+    except py7zr.exceptions.UnsupportedCompressionMethodError:
+        raise FileDropError('この7zの圧縮方式には対応していません。') from None
+    except py7zr.exceptions.PasswordRequired:
+        raise FileDropError('この7zの読み取りにはパスワードが必要です。') from None
+    except Exception as error:
+        raise FileDropError(f'7zデータを展開できませんでした（{type(error).__name__}）。') from None
     finally:
         for writer in handles:writer.stream.close()

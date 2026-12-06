@@ -156,7 +156,7 @@ class FileDropController(QObject):
                 try:
                     check_identities(paths,expected);result,error=perform(operation,paths[0],rules[0],now),''
                 except FileDropError as problem:result,error={},str(problem)
-                except Exception:result,error={},'処理を完了できません。ファイル・移動先・プリンターを確認してください。'
+                except Exception as problem:result,error={},f'処理中にエラーが発生しました（{type(problem).__name__}）。'
             try:self.completed.emit(result,error)
             except RuntimeError:pass
         threading.Thread(target=work,name='Yohaku-file-operation',daemon=False).start()
@@ -169,7 +169,7 @@ class FileDropController(QObject):
         phrase=self.owner.engine.system_phrase
         if result.get('batch'):
             total=result['total'];completed=result['completed']
-            if error:text=phrase('operation_failed')+'\n'+error
+            if error:text=error+'\n'+phrase('operation_failed')
             elif result['operation']=='print_pdf':text=phrase('print_sent')
             elif result['operation']=='extract':text=phrase('extracted_only',{'path':str(total)+'件'})
             else:text=phrase('moved',{'path':str(total)+'件'})
@@ -178,7 +178,7 @@ class FileDropController(QObject):
             if any(row['result'].get('source_retained') for row in completed):text+='\n'+phrase('source_retained')
             if result['remaining']:text+='\n未処理（失敗した項目を含む）:\n'+'\n'.join('・'+name for name in result['remaining'])
         elif error:
-            text = phrase('operation_failed')+'\n'+error
+            text = error+'\n'+phrase('operation_failed')
         elif 'printed' in result:
             text = phrase('print_sent' if result['printed'] else 'print_cancelled')
         elif result.get('extracted'):

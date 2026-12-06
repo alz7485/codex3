@@ -19,6 +19,17 @@ class SevenZipTests(unittest.TestCase):
             result=execute('extract',source,self.rule,datetime(2026,10,1))
             self.assertTrue(source.exists());self.assertTrue(result['source_preserved'])
             self.assertEqual((self.out/name/'dir/note.txt').read_bytes(),b'hello');self.assertEqual((self.out/name/'empty.txt').read_bytes(),b'')
+    def test_plain_archive_with_explicit_relative_prefix(self):
+        source = self.root/'relative.7z'
+        with py7zr.SevenZipFile(source, 'w') as archive:
+            archive.writestr(b'data', 'note.txt')
+            # The high-level writer normally strips this valid producer spelling.
+            archive.header.files_info.files[-1]['filename'] = './部門/資料.txt'
+        self.rule['password_template'] = ''
+        execute('extract', source, self.rule)
+        self.assertEqual((self.out/'relative/部門/資料.txt').read_bytes(), b'data')
+        self.assertTrue(source.exists())
+
     def test_wrong_password_keeps_source_and_publishes_nothing(self):
         source=self.root/'secret.7z'
         with py7zr.SevenZipFile(source,'w',password='different',header_encryption=True) as archive:archive.writestr(b'hello','note.txt')

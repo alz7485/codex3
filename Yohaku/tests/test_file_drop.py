@@ -189,8 +189,16 @@ class FileDropTests(unittest.TestCase):
         result = execute('move_extract', source, rule, datetime(2026, 1, 1))
         self.assertEqual((Path(result['extracted'])/'フォルダー/資料.txt').read_bytes(), b'content')
 
+    def test_plain_zip_with_relative_root_and_windows_separators(self):
+        source = self.zip(rows={'./': b'', './部門\\資料.txt': b'data'})
+        rule = self.rule(1)
+        rule['actions'] = [dict(action='extract', label='解凍する')]
+        result = execute('extract', source, rule)
+        self.assertEqual((Path(result['extracted'])/'部門'/'資料.txt').read_bytes(), b'data')
+        self.assertTrue(source.exists())
+
     def test_path_traversal_absolute_paths_reserved_names_and_symlinks_are_rejected(self):
-        for index, name in enumerate(('../escape', '/abs', 'C:/drive', 'folder\\escape', 'file:stream', 'NUL.txt', 'NUL .txt', 'COM¹.txt', 'a/../b', 'bad.')):
+        for index, name in enumerate(('../escape', '/abs', 'C:/drive', 'folder\\..\\escape', 'file:stream', 'NUL.txt', 'NUL .txt', 'COM¹.txt', 'a/../b', 'bad.')):
             source = self.zip(name=f'bad{index}.zip', rows={name: b'content'})
             with self.subTest(member=name), self.assertRaises(FileDropError): execute('move_extract', source, self.rule(1))
             self.assertTrue(source.exists()); self.assertEqual(list(self.output.iterdir()), [])
