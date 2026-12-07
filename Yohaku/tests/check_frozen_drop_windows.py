@@ -9,6 +9,8 @@ import time
 import zipfile
 from pathlib import Path
 
+sys.coinit_flags = 2  # OLE drag-and-drop requires a single-threaded apartment.
+
 import py7zr
 import win32api
 import win32con
@@ -86,26 +88,46 @@ def check(executable):
                     return hwnd,(x+r)//2,(y+b)//2
         hwnd,x,y = until("mascot window missing", mascot)
         print("resident", hwnd,x,y, flush=True)
-        source = QWidget()
+        class Source(QWidget):
+            action = None
+            def mousePressEvent(self, event):
+                super().mousePressEvent(event)
+                drag = QDrag(self)
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+                drag.setMimeData(mime)
+                self.action = drag.exec(Qt.DropAction.CopyAction)
+                print("drop action", self.action, flush=True)
+
+        source = Source()
         source.setGeometry(60, 80, 120, 80)
         source.show()
+        source.raise_()
+        source.activateWindow()
         app.processEvents()
         start = source.mapToGlobal(QPoint(40,40))
-        win32api.SetCursorPos((start.x(), start.y()))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN,0,0)
-        mime = QMimeData()
-        mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
-        drag = QDrag(source)
-        drag.setMimeData(mime)
-        def move():
-            win32api.SetCursorPos((x,y))
-            win32api.mouse_event(win32con.MOUSEEVENTF_MOVE,1,0)
-        def release():
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP,0,0)
-        QTimer.singleShot(150,move)
-        QTimer.singleShot(800,release)
-        action = drag.exec(Qt.DropAction.CopyAction)
-        print("OLE drop result", action, "windows",windows(proc.pid), flush=True)
+        from threading import Thread
+        def drive():
+            try:
+                time.sleep(1)
+                win32api.SetCursorPos((start.x(), start.y()))
+                time.sleep(.25)
+                print("mouse start", win32api.GetCursorPos(), "source", int(source.winId()), flush=True)
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN,0,0)
+                time.sleep(.25)
+                for i in range(1, 13):
+                    win32api.SetCursorPos((start.x()+(x-start.x())*i//12,start.y()+(y-start.y())*i//12))
+                    time.sleep(.07)
+                print("mouse target", win32api.GetCursorPos(), "hit",win32gui.WindowFromPoint((x,y)),
+                      "expected", hwnd, flush=True)
+                time.sleep(.4)
+            finally:
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP,0,0)
+        driver = Thread(target=drive)
+        driver.start()
+        until("drag source did not receive press", lambda:source.action is not None)
+        driver.join()
+        print("windows after gesture",windows(proc.pid),flush=True)
         until("extract button missing", lambda: button(proc.pid, "解凍する")).invoke()
         until("destination button missing", lambda: button(proc.pid, "QA extraction")).invoke()
         for path, original in zip(paths, hashes):
